@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
@@ -7,10 +8,13 @@ from fastapi import UploadFile
 from sqlalchemy.orm import Session
 
 from app.database.config import settings
+from app.documents.text_extractor import DocumentExtractionError, TextExtractor
 from app.models.user import User
 from app.repositories.assistant_repository import AssistantRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.organization_repository import OrganizationRepository
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentUploadError(ValueError):
@@ -26,6 +30,7 @@ class DocumentIngestionService:
         self.assistant_repository = AssistantRepository(db)
         self.document_repository = DocumentRepository(db)
         self.organization_repository = OrganizationRepository(db)
+        self.text_extractor = TextExtractor()
 
     def create_document(self, *, user: User, file: UploadFile):
         organization = self.organization_repository.get_by_user_id(user.id)
@@ -72,6 +77,7 @@ class DocumentIngestionService:
                 storage_path=str(storage_path.resolve()),
                 mime_type=file.content_type,
             )
+            document.status = "processing"
             self.db.commit()
         except Exception:
             self.db.rollback()
@@ -83,13 +89,50 @@ class DocumentIngestionService:
             raise
 
         self.db.refresh(document)
+        document_id = document.id
+
+        try:
+            extraction = self.text_extractor.extract(
+                storage_path,
+                document.source_type,
+            )
+        except DocumentExtractionError as exc:
+            self.document_repository.update_status(
+                document,
+                status="failed",
+                processing_error=str(exc),
+            )
+        except Exception:
+            self.db.rollback()
+            logger.exception("Unexpected extraction failure for document %s", document_id)
+            document = self.document_repository.get_by_id(document_id)
+            if document is None:
+                raise RuntimeError("Uploaded document disappeared during extraction.")
+            self.document_repository.update_status(
+                document,
+                status="failed",
+                processing_error="Document extraction failed unexpectedly.",
+            )
+        else:
+            self.document_repository.update_status(
+                document,
+                status="completed",
+                extracted_text=extraction.text,
+                extraction_metadata={
+                    **extraction.metadata,
+                    "filename": original_filename,
+                },
+                processing_error=None,
+            )
+        self.db.commit()
+        self.db.refresh(document)
         return document
 
     @staticmethod
     def _validate_file_contents(suffix: str, file_bytes: bytes) -> None:
         if not file_bytes:
             raise DocumentUploadError("The uploaded file is empty")
-        if suffix == ".pdf" and not file_bytes.startswith(b"%PDF-"):
+        if suffix == ".pdf" and b"%PDF-" not in file_bytes[:1024]:
             raise DocumentUploadError("The uploaded file is not a valid PDF")
         if suffix == ".docx":
             try:
@@ -103,8 +146,3 @@ class DocumentIngestionService:
                         raise DocumentUploadError("The uploaded file is not a valid DOCX document")
             except BadZipFile as exc:
                 raise DocumentUploadError("The uploaded file is not a valid DOCX document") from exc
-        if suffix == ".txt":
-            try:
-                file_bytes.decode("utf-8-sig")
-            except UnicodeDecodeError as exc:
-                raise DocumentUploadError("TXT files must use UTF-8 encoding") from exc

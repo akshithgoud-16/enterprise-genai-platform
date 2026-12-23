@@ -1,3 +1,5 @@
+from typing import Any
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -48,10 +50,12 @@ class DocumentRepository:
         *,
         status: str,
         extracted_text: str | None = None,
+        extraction_metadata: dict[str, Any] | None = None,
         processing_error: str | None = None,
     ) -> Document:
         document.status = status
         document.extracted_text = extracted_text
+        document.extraction_metadata = extraction_metadata
         document.processing_error = processing_error
         self.db.flush()
         return document

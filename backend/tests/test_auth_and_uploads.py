@@ -1,8 +1,10 @@
 from io import BytesIO
-from zipfile import ZIP_DEFLATED, ZipFile
 
+import pymupdf
 import pytest
+from docx import Document as DocxDocument
 
+from app.models.document import Document
 from app.models.user import User
 from conftest import TestSessionLocal
 
@@ -79,20 +81,39 @@ def test_private_endpoints_require_token(client, path):
     ("filename", "content", "content_type"),
     [
         ("guide.txt", b"UTF-8 business document", "text/plain"),
-        ("guide.pdf", b"%PDF-1.7\nminimal test PDF", "application/pdf"),
+        ("guide.pdf", None, "application/pdf"),
         ("guide.docx", None, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
     ],
 )
-def test_authenticated_upload_supports_allowed_types(client, filename, content, content_type, tmp_path, monkeypatch):
+def test_authenticated_upload_extracts_allowed_types(client, filename, content, content_type, tmp_path, monkeypatch):
     from app.database.config import settings
 
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
     account = register(client)
-    if filename.endswith(".docx"):
+    expected_text = "UTF-8 business document"
+    expected_type = filename.rsplit(".", 1)[-1]
+    if filename.endswith(".pdf"):
+        pdf = pymupdf.open()
+        page = pdf.new_page()
+        page.insert_text((72, 72), "PDF extracted text")
+        content = pdf.tobytes()
+        pdf.close()
+        expected_text = "PDF extracted text"
+    elif filename.endswith(".docx"):
+        docx = DocxDocument()
+        docx.add_paragraph("DOCX extracted text")
+        table = docx.add_table(rows=2, cols=2)
+        table.cell(0, 0).text = "Topic"
+        table.cell(0, 1).text = "Details"
+        table.cell(1, 0).text = "Budget"
+        table.cell(1, 1).text = "Approved"
         archive_bytes = BytesIO()
-        with ZipFile(archive_bytes, "w", ZIP_DEFLATED) as archive:
-            archive.writestr("word/document.xml", "<document/>")
+        docx.save(archive_bytes)
         content = archive_bytes.getvalue()
+        expected_text = (
+            "DOCX extracted text\n\n"
+            "Table 1:\nTopic | Details\nBudget | Approved"
+        )
 
     response = client.post(
         "/documents/upload",
@@ -102,10 +123,57 @@ def test_authenticated_upload_supports_allowed_types(client, filename, content, 
 
     assert response.status_code == 201
     document = response.json()["document"]
-    assert document["status"] == "pending_ingestion"
+    assert document["status"] == "completed"
     assert document["original_filename"] == filename
     assert "storage_path" not in document
+    with TestSessionLocal() as db:
+        stored_document = db.get(Document, document["id"])
+        assert stored_document is not None
+        assert stored_document.extracted_text == expected_text
+        assert stored_document.extraction_metadata["file_type"] == expected_type
+        assert stored_document.extraction_metadata["filename"] == filename
+        assert stored_document.processing_error is None
+        if expected_type == "pdf":
+            assert stored_document.extraction_metadata["page_count"] == 1
+            assert stored_document.extraction_metadata["pages"][0]["page_number"] == 1
+        elif expected_type == "docx":
+            assert [block["type"] for block in stored_document.extraction_metadata["blocks"]] == [
+                "paragraph",
+                "table",
+            ]
+        else:
+            assert stored_document.extraction_metadata["encoding"] == "utf-8"
     assert len(client.get("/documents", headers=auth_headers(account)).json()) == 1
+
+
+def test_upload_records_extraction_failure_without_losing_document(client, tmp_path, monkeypatch):
+    from app.database.config import settings
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    account = register(client)
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    image = pymupdf.Pixmap(pymupdf.csRGB, (0, 0, 80, 80), 0)
+    image.clear_with(255)
+    page.insert_image(page.rect, pixmap=image)
+    content = pdf.tobytes()
+    pdf.close()
+
+    response = client.post(
+        "/documents/upload",
+        headers=auth_headers(account),
+        files={"file": ("scanned.pdf", content, "application/pdf")},
+    )
+
+    assert response.status_code == 201
+    uploaded = response.json()["document"]
+    assert uploaded["status"] == "failed"
+    assert "OCR is required" in uploaded["processing_error"]
+    with TestSessionLocal() as db:
+        stored_document = db.get(Document, uploaded["id"])
+        assert stored_document is not None
+        assert stored_document.extracted_text is None
+        assert stored_document.extraction_metadata is None
 
 
 def test_upload_requires_authentication(client):
