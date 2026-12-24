@@ -4,7 +4,6 @@ from sqlalchemy.orm import Session
 
 from app.documents.chunker import TextChunker
 from app.documents.text_extractor import TextExtractor
-from app.embeddings.embedding_service import EmbeddingService
 from app.models.document import Document
 from app.repositories.document_chunk_repository import DocumentChunkRepository
 from app.repositories.document_repository import DocumentRepository
@@ -17,7 +16,6 @@ class RAGIngestionService:
         self.document_chunk_repository = DocumentChunkRepository(db)
         self.text_extractor = TextExtractor()
         self.chunker = TextChunker()
-        self.embedding_service = EmbeddingService()
 
     def process_document(self, document_id: int) -> None:
         document = self.document_repository.get_by_id(document_id)
@@ -34,24 +32,31 @@ class RAGIngestionService:
             self.db.commit()
 
             extracted_text = self._extract_text(document)
-            chunks = self.chunker.chunk_text(extracted_text)
+            self.document_chunk_repository.delete_for_document(document.id)
+            chunks = self.chunker.chunk_document(
+                extracted_text,
+                document.extraction_metadata,
+                document.source_type,
+            )
             if not chunks:
                 raise ValueError("No chunks were produced from the document text")
 
-            embeddings = self.embedding_service.embed_texts(chunks)
-            for chunk_index, (chunk_text, embedding) in enumerate(zip(chunks, embeddings)):
+            for chunk_index, chunk in enumerate(chunks):
                 self.document_chunk_repository.create(
                     document_id=document.id,
+                    organization_id=document.organization_id,
+                    assistant_id=document.assistant_id,
                     chunk_index=chunk_index,
-                    content=chunk_text,
-                    vector_point_id=None,
-                    embedding_provider=embedding.provider,
-                    embedding=embedding.vector,
+                    content=chunk.content,
+                    token_count=chunk.token_count,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end,
+                    section=chunk.section,
                 )
 
             self.document_repository.update_status(
                 document,
-                status="indexed",
+                status="completed",
                 extracted_text=extracted_text,
                 extraction_metadata=document.extraction_metadata,
                 processing_error=None,
@@ -64,6 +69,7 @@ class RAGIngestionService:
             if document is None:
                 return
 
+            self.document_chunk_repository.delete_for_document(document_id)
             self.document_repository.update_status(
                 document,
                 status="failed",

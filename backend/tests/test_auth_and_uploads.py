@@ -5,8 +5,20 @@ import pytest
 from docx import Document as DocxDocument
 
 from app.models.document import Document
+from app.models.document_chunk import DocumentChunk
 from app.models.user import User
 from conftest import TestSessionLocal
+
+
+@pytest.fixture(autouse=True)
+def stub_gemini_token_count(monkeypatch):
+    from app.documents.token_counter import GeminiTokenCounter
+
+    monkeypatch.setattr(
+        GeminiTokenCounter,
+        "count_tokens",
+        lambda _self, text: len(text.split()),
+    )
 
 
 def register(client, email="person@example.com", name="Test Person"):
@@ -101,7 +113,7 @@ def test_authenticated_upload_extracts_allowed_types(client, filename, content, 
         expected_text = "PDF extracted text"
     elif filename.endswith(".docx"):
         docx = DocxDocument()
-        docx.add_paragraph("DOCX extracted text")
+        docx.add_paragraph("DOCX extracted text", style="Heading 1")
         table = docx.add_table(rows=2, cols=2)
         table.cell(0, 0).text = "Topic"
         table.cell(0, 1).text = "Details"
@@ -133,14 +145,27 @@ def test_authenticated_upload_extracts_allowed_types(client, filename, content, 
         assert stored_document.extraction_metadata["file_type"] == expected_type
         assert stored_document.extraction_metadata["filename"] == filename
         assert stored_document.processing_error is None
+        chunks = (
+            db.query(DocumentChunk)
+            .filter_by(document_id=stored_document.id)
+            .order_by(DocumentChunk.chunk_index)
+            .all()
+        )
+        assert len(chunks) == 1
+        assert chunks[0].organization_id == stored_document.organization_id
+        assert chunks[0].assistant_id == stored_document.assistant_id
+        assert chunks[0].chunk_index == 0
+        assert chunks[0].token_count == len(chunks[0].content.split())
         if expected_type == "pdf":
             assert stored_document.extraction_metadata["page_count"] == 1
             assert stored_document.extraction_metadata["pages"][0]["page_number"] == 1
+            assert (chunks[0].page_start, chunks[0].page_end) == (1, 1)
         elif expected_type == "docx":
             assert [block["type"] for block in stored_document.extraction_metadata["blocks"]] == [
                 "paragraph",
                 "table",
             ]
+            assert chunks[0].section == "DOCX extracted text"
         else:
             assert stored_document.extraction_metadata["encoding"] == "utf-8"
     assert len(client.get("/documents", headers=auth_headers(account)).json()) == 1
@@ -176,6 +201,88 @@ def test_upload_records_extraction_failure_without_losing_document(client, tmp_p
         assert stored_document.extraction_metadata is None
 
 
+def test_chunking_failure_marks_document_failed_and_clears_chunks(
+    client,
+    tmp_path,
+    monkeypatch,
+):
+    from app.database.config import settings
+    from app.documents.token_counter import GeminiTokenCounter
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+
+    def fail_count(_self, _text):
+        raise RuntimeError("token counter unavailable")
+
+    monkeypatch.setattr(GeminiTokenCounter, "count_tokens", fail_count)
+    account = register(client)
+    response = client.post(
+        "/documents/upload",
+        headers=auth_headers(account),
+        files={"file": ("unavailable.txt", b"valid extracted text", "text/plain")},
+    )
+
+    assert response.status_code == 201
+    uploaded = response.json()["document"]
+    assert uploaded["status"] == "failed"
+    assert "token counter unavailable" in uploaded["processing_error"]
+    with TestSessionLocal() as db:
+        assert db.query(DocumentChunk).filter_by(document_id=uploaded["id"]).count() == 0
+
+
+def test_reprocessing_replaces_chunks_without_duplicates(client, tmp_path, monkeypatch):
+    from app.database.config import settings
+    from app.services.rag_ingestion_service import RAGIngestionService
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    account = register(client)
+    response = client.post(
+        "/documents/upload",
+        headers=auth_headers(account),
+        files={"file": ("repeat.txt", b"repeatable document text", "text/plain")},
+    )
+    document_id = response.json()["document"]["id"]
+
+    with TestSessionLocal() as db:
+        RAGIngestionService(db).process_document(document_id)
+        chunks = (
+            db.query(DocumentChunk)
+            .filter_by(document_id=document_id)
+            .order_by(DocumentChunk.chunk_index)
+            .all()
+        )
+
+    assert [chunk.chunk_index for chunk in chunks] == [0]
+    assert chunks[0].content == "repeatable document text"
+
+
+def test_failed_reprocessing_removes_stale_chunks(client, tmp_path, monkeypatch):
+    from app.database.config import settings
+    from app.documents.token_counter import GeminiTokenCounter
+    from app.services.rag_ingestion_service import RAGIngestionService
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    account = register(client)
+    response = client.post(
+        "/documents/upload",
+        headers=auth_headers(account),
+        files={"file": ("repeat.txt", b"repeatable document text", "text/plain")},
+    )
+    document_id = response.json()["document"]["id"]
+
+    def fail_count(_self, _text):
+        raise RuntimeError("token counter unavailable")
+
+    monkeypatch.setattr(GeminiTokenCounter, "count_tokens", fail_count)
+    with TestSessionLocal() as db:
+        RAGIngestionService(db).process_document(document_id)
+        document = db.get(Document, document_id)
+        chunk_count = db.query(DocumentChunk).filter_by(document_id=document_id).count()
+
+    assert document.status == "failed"
+    assert chunk_count == 0
+
+
 def test_upload_requires_authentication(client):
     response = client.post(
         "/documents/upload",
@@ -207,6 +314,21 @@ def test_users_only_list_their_documents_and_cannot_choose_another_assistant(cli
     assert first_upload.status_code == 201
     assert second_upload.status_code == 201
     assert second_upload.json()["document"]["assistant_id"] != first_assistant["id"]
+    with TestSessionLocal() as db:
+        first_chunks = (
+            db.query(DocumentChunk)
+            .filter_by(document_id=first_upload.json()["document"]["id"])
+            .all()
+        )
+        second_chunks = (
+            db.query(DocumentChunk)
+            .filter_by(document_id=second_upload.json()["document"]["id"])
+            .all()
+        )
+        assert len(first_chunks) == len(second_chunks) == 1
+        assert first_chunks[0].organization_id != second_chunks[0].organization_id
+        assert first_chunks[0].assistant_id == first_assistant["id"]
+        assert second_chunks[0].assistant_id == second_upload.json()["document"]["assistant_id"]
     assert [item["original_filename"] for item in client.get(
         "/documents", headers=auth_headers(first_account)
     ).json()] == ["first.txt"]

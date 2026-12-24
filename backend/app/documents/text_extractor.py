@@ -153,6 +153,7 @@ class _DocxExtractor:
                                 "position": block_index,
                                 "type": "paragraph",
                                 "paragraph_index": paragraph_index,
+                                "style": block.style.name,
                                 "text": paragraph_text,
                             }
                         )

@@ -1,4 +1,4 @@
-from pydantic import SecretStr, field_validator
+from pydantic import SecretStr, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -11,7 +11,10 @@ class Settings(BaseSettings):
     MAX_UPLOAD_SIZE_BYTES: int = 10 * 1024 * 1024
     GEMINI_API_KEY: str | None = None
     GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
+    GEMINI_TOKENIZER_MODEL: str = "gemini-3.8-flash"
     EMBEDDING_DIMENSION: int = 768
+    CHUNK_SIZE_TOKENS: int = 400
+    CHUNK_OVERLAP_TOKENS: int = 60
 
     @field_validator("JWT_SECRET_KEY")
     @classmethod
@@ -25,6 +28,27 @@ class Settings(BaseSettings):
     def validate_positive_settings(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("This setting must be greater than zero")
+        return value
+
+    @field_validator("CHUNK_SIZE_TOKENS")
+    @classmethod
+    def validate_chunk_size(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("CHUNK_SIZE_TOKENS must be greater than zero")
+        return value
+
+    @field_validator("CHUNK_OVERLAP_TOKENS")
+    @classmethod
+    def validate_chunk_overlap_below_size(
+        cls,
+        value: int,
+        info: ValidationInfo,
+    ) -> int:
+        chunk_size = info.data.get("CHUNK_SIZE_TOKENS", 400)
+        if value < 0:
+            raise ValueError("CHUNK_OVERLAP_TOKENS must be non-negative")
+        if value >= chunk_size:
+            raise ValueError("CHUNK_OVERLAP_TOKENS must be smaller than CHUNK_SIZE_TOKENS")
         return value
 
     model_config = SettingsConfigDict(

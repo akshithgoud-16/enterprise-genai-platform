@@ -9,8 +9,10 @@ from sqlalchemy.orm import Session
 
 from app.database.config import settings
 from app.documents.text_extractor import DocumentExtractionError, TextExtractor
+from app.documents.chunker import TextChunker
 from app.models.user import User
 from app.repositories.assistant_repository import AssistantRepository
+from app.repositories.document_chunk_repository import DocumentChunkRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.organization_repository import OrganizationRepository
 
@@ -31,6 +33,8 @@ class DocumentIngestionService:
         self.document_repository = DocumentRepository(db)
         self.organization_repository = OrganizationRepository(db)
         self.text_extractor = TextExtractor()
+        self.chunker = TextChunker()
+        self.document_chunk_repository = DocumentChunkRepository(db)
 
     def create_document(self, *, user: User, file: UploadFile):
         organization = self.organization_repository.get_by_user_id(user.id)
@@ -97,36 +101,79 @@ class DocumentIngestionService:
                 document.source_type,
             )
         except DocumentExtractionError as exc:
-            self.document_repository.update_status(
-                document,
-                status="failed",
-                processing_error=str(exc),
-            )
+            self._mark_failed(document_id, str(exc))
         except Exception:
             self.db.rollback()
             logger.exception("Unexpected extraction failure for document %s", document_id)
-            document = self.document_repository.get_by_id(document_id)
-            if document is None:
-                raise RuntimeError("Uploaded document disappeared during extraction.")
-            self.document_repository.update_status(
-                document,
-                status="failed",
-                processing_error="Document extraction failed unexpectedly.",
-            )
+            self._mark_failed(document_id, "Document extraction failed unexpectedly.")
         else:
-            self.document_repository.update_status(
-                document,
-                status="completed",
-                extracted_text=extraction.text,
-                extraction_metadata={
-                    **extraction.metadata,
-                    "filename": original_filename,
-                },
-                processing_error=None,
-            )
-        self.db.commit()
+            extraction_metadata = {
+                **extraction.metadata,
+                "filename": original_filename,
+            }
+            try:
+                self.document_chunk_repository.delete_for_document(document.id)
+                chunks = self.chunker.chunk_document(
+                    extraction.text,
+                    extraction_metadata,
+                    document.source_type,
+                )
+                if not chunks:
+                    raise ValueError("No chunks were produced from the extracted document text")
+
+                for chunk_index, chunk in enumerate(chunks):
+                    self.document_chunk_repository.create(
+                        document_id=document.id,
+                        organization_id=document.organization_id,
+                        assistant_id=document.assistant_id,
+                        chunk_index=chunk_index,
+                        content=chunk.content,
+                        token_count=chunk.token_count,
+                        page_start=chunk.page_start,
+                        page_end=chunk.page_end,
+                        section=chunk.section,
+                    )
+
+                self.document_repository.update_status(
+                    document,
+                    status="completed",
+                    extracted_text=extraction.text,
+                    extraction_metadata=extraction_metadata,
+                    processing_error=None,
+                )
+                self.db.commit()
+            except Exception as exc:
+                self.db.rollback()
+                logger.exception("Chunking failed for document %s", document_id)
+                self._mark_failed(
+                    document_id,
+                    f"Document chunking failed: {exc}",
+                    extracted_text=extraction.text,
+                    extraction_metadata=extraction_metadata,
+                )
         self.db.refresh(document)
         return document
+
+    def _mark_failed(
+        self,
+        document_id: int,
+        message: str,
+        *,
+        extracted_text: str | None = None,
+        extraction_metadata: dict | None = None,
+    ) -> None:
+        document = self.document_repository.get_by_id(document_id)
+        if document is None:
+            raise RuntimeError("Uploaded document disappeared during processing.")
+        self.document_chunk_repository.delete_for_document(document_id)
+        self.document_repository.update_status(
+            document,
+            status="failed",
+            extracted_text=extracted_text,
+            extraction_metadata=extraction_metadata,
+            processing_error=message,
+        )
+        self.db.commit()
 
     @staticmethod
     def _validate_file_contents(suffix: str, file_bytes: bytes) -> None:
