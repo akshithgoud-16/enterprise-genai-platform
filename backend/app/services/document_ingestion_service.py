@@ -15,6 +15,7 @@ from app.repositories.assistant_repository import AssistantRepository
 from app.repositories.document_chunk_repository import DocumentChunkRepository
 from app.repositories.document_repository import DocumentRepository
 from app.repositories.organization_repository import OrganizationRepository
+from app.services.chunk_embedding_service import ChunkEmbeddingService
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ class DocumentIngestionService:
         self.text_extractor = TextExtractor()
         self.chunker = TextChunker()
         self.document_chunk_repository = DocumentChunkRepository(db)
+        self.chunk_embedding_service = ChunkEmbeddingService(db)
 
     def create_document(self, *, user: User, file: UploadFile):
         organization = self.organization_repository.get_by_user_id(user.id)
@@ -111,8 +113,8 @@ class DocumentIngestionService:
                 **extraction.metadata,
                 "filename": original_filename,
             }
+            embedding_stage_started = False
             try:
-                self.document_chunk_repository.delete_for_document(document.id)
                 chunks = self.chunker.chunk_document(
                     extraction.text,
                     extraction_metadata,
@@ -121,18 +123,8 @@ class DocumentIngestionService:
                 if not chunks:
                     raise ValueError("No chunks were produced from the extracted document text")
 
-                for chunk_index, chunk in enumerate(chunks):
-                    self.document_chunk_repository.create(
-                        document_id=document.id,
-                        organization_id=document.organization_id,
-                        assistant_id=document.assistant_id,
-                        chunk_index=chunk_index,
-                        content=chunk.content,
-                        token_count=chunk.token_count,
-                        page_start=chunk.page_start,
-                        page_end=chunk.page_end,
-                        section=chunk.section,
-                    )
+                embedding_stage_started = True
+                self.chunk_embedding_service.store_chunks(document, chunks)
 
                 self.document_repository.update_status(
                     document,
@@ -144,12 +136,13 @@ class DocumentIngestionService:
                 self.db.commit()
             except Exception as exc:
                 self.db.rollback()
-                logger.exception("Chunking failed for document %s", document_id)
+                logger.exception("Chunk embedding or persistence failed for document %s", document_id)
                 self._mark_failed(
                     document_id,
-                    f"Document chunking failed: {exc}",
+                    f"Document processing failed: {exc}",
                     extracted_text=extraction.text,
                     extraction_metadata=extraction_metadata,
+                    clear_chunks=not embedding_stage_started,
                 )
         self.db.refresh(document)
         return document
@@ -161,11 +154,13 @@ class DocumentIngestionService:
         *,
         extracted_text: str | None = None,
         extraction_metadata: dict | None = None,
+        clear_chunks: bool = True,
     ) -> None:
         document = self.document_repository.get_by_id(document_id)
         if document is None:
             raise RuntimeError("Uploaded document disappeared during processing.")
-        self.document_chunk_repository.delete_for_document(document_id)
+        if clear_chunks:
+            self.document_chunk_repository.delete_for_document(document_id)
         self.document_repository.update_status(
             document,
             status="failed",

@@ -7,6 +7,7 @@ from app.documents.text_extractor import TextExtractor
 from app.models.document import Document
 from app.repositories.document_chunk_repository import DocumentChunkRepository
 from app.repositories.document_repository import DocumentRepository
+from app.services.chunk_embedding_service import ChunkEmbeddingService
 
 
 class RAGIngestionService:
@@ -16,12 +17,14 @@ class RAGIngestionService:
         self.document_chunk_repository = DocumentChunkRepository(db)
         self.text_extractor = TextExtractor()
         self.chunker = TextChunker()
+        self.chunk_embedding_service = ChunkEmbeddingService(db)
 
     def process_document(self, document_id: int) -> None:
         document = self.document_repository.get_by_id(document_id)
         if document is None:
             return
 
+        embedding_stage_started = False
         try:
             self.document_repository.update_status(
                 document,
@@ -32,7 +35,6 @@ class RAGIngestionService:
             self.db.commit()
 
             extracted_text = self._extract_text(document)
-            self.document_chunk_repository.delete_for_document(document.id)
             chunks = self.chunker.chunk_document(
                 extracted_text,
                 document.extraction_metadata,
@@ -41,18 +43,8 @@ class RAGIngestionService:
             if not chunks:
                 raise ValueError("No chunks were produced from the document text")
 
-            for chunk_index, chunk in enumerate(chunks):
-                self.document_chunk_repository.create(
-                    document_id=document.id,
-                    organization_id=document.organization_id,
-                    assistant_id=document.assistant_id,
-                    chunk_index=chunk_index,
-                    content=chunk.content,
-                    token_count=chunk.token_count,
-                    page_start=chunk.page_start,
-                    page_end=chunk.page_end,
-                    section=chunk.section,
-                )
+            embedding_stage_started = True
+            self.chunk_embedding_service.store_chunks(document, chunks)
 
             self.document_repository.update_status(
                 document,
@@ -69,7 +61,8 @@ class RAGIngestionService:
             if document is None:
                 return
 
-            self.document_chunk_repository.delete_for_document(document_id)
+            if not embedding_stage_started:
+                self.document_chunk_repository.delete_for_document(document_id)
             self.document_repository.update_status(
                 document,
                 status="failed",

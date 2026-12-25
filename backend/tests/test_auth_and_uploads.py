@@ -7,6 +7,7 @@ from docx import Document as DocxDocument
 from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 from app.models.user import User
+from app.embeddings.embedding_service import EmbeddingResult, EmbeddingService
 from conftest import TestSessionLocal
 
 
@@ -18,6 +19,15 @@ def stub_gemini_token_count(monkeypatch):
         GeminiTokenCounter,
         "count_tokens",
         lambda _self, text: len(text.split()),
+    )
+
+
+@pytest.fixture(autouse=True)
+def stub_document_embeddings(monkeypatch):
+    monkeypatch.setattr(
+        EmbeddingService,
+        "embed_text",
+        lambda _self, _text: EmbeddingResult("gemini", [0.01] * 768),
     )
 
 
@@ -254,6 +264,94 @@ def test_reprocessing_replaces_chunks_without_duplicates(client, tmp_path, monke
 
     assert [chunk.chunk_index for chunk in chunks] == [0]
     assert chunks[0].content == "repeatable document text"
+
+
+def test_upload_embeds_and_persists_chunks_and_reprocessing_reuses_vectors(
+    client,
+    tmp_path,
+    monkeypatch,
+):
+    from app.database.config import settings
+    from app.services.rag_ingestion_service import RAGIngestionService
+
+    calls = []
+
+    def embed_text(_self, text):
+        calls.append(text)
+        return EmbeddingResult("gemini", [0.02] * 768)
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(EmbeddingService, "embed_text", embed_text)
+    account = register(client)
+    response = client.post(
+        "/documents/upload",
+        headers=auth_headers(account),
+        files={"file": ("vector.txt", b"embedding persistence document", "text/plain")},
+    )
+
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+    assert response.json()["document"]["status"] == "completed"
+    assert calls == ["embedding persistence document"]
+    with TestSessionLocal() as db:
+        chunk = db.query(DocumentChunk).filter_by(document_id=document_id).one()
+        assert len(chunk.embedding) == 768
+        assert chunk.embedding_provider == "gemini:gemini-embedding-001"
+        RAGIngestionService(db).process_document(document_id)
+        chunks = db.query(DocumentChunk).filter_by(document_id=document_id).all()
+
+    assert calls == ["embedding persistence document"]
+    assert len(chunks) == 1
+    assert len(chunks[0].embedding) == 768
+
+
+def test_partial_embedding_failure_keeps_successful_vectors_for_retry(
+    client,
+    tmp_path,
+    monkeypatch,
+):
+    from app.database.config import settings
+    from app.embeddings.embedding_service import EmbeddingError
+    from app.services.rag_ingestion_service import RAGIngestionService
+
+    calls = []
+
+    def embed_text(_self, text):
+        calls.append(text)
+        if len(calls) == 2:
+            raise EmbeddingError("Gemini embedding request failed")
+        return EmbeddingResult("gemini", [0.03] * 768)
+
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
+    monkeypatch.setattr(EmbeddingService, "embed_text", embed_text)
+    account = register(client)
+    content = " ".join(f"word{index}" for index in range(450)).encode()
+    response = client.post(
+        "/documents/upload",
+        headers=auth_headers(account),
+        files={"file": ("partial.txt", content, "text/plain")},
+    )
+
+    assert response.status_code == 201
+    document_id = response.json()["document"]["id"]
+    assert response.json()["document"]["status"] == "failed"
+    with TestSessionLocal() as db:
+        saved = db.query(DocumentChunk).filter_by(document_id=document_id).all()
+        assert len(saved) == 1
+        assert len(saved[0].embedding) == 768
+        RAGIngestionService(db).process_document(document_id)
+        document = db.get(Document, document_id)
+        chunks = (
+            db.query(DocumentChunk)
+            .filter_by(document_id=document_id)
+            .order_by(DocumentChunk.chunk_index)
+            .all()
+        )
+
+    assert document.status == "completed"
+    assert [chunk.chunk_index for chunk in chunks] == [0, 1]
+    assert all(len(chunk.embedding) == 768 for chunk in chunks)
+    assert len(calls) == 3
 
 
 def test_failed_reprocessing_removes_stale_chunks(client, tmp_path, monkeypatch):
