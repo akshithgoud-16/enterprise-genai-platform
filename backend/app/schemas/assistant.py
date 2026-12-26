@@ -28,9 +28,26 @@ class AssistantQuery(BaseModel):
 class RetrievedChunk(BaseModel):
     content: str
     document_id: int
+    document_name: str
+    page_start: int | None
+    page_end: int | None
     chunk_index: int
     similarity: float
 
 
 class AssistantQueryResponse(BaseModel):
     chunks: list[RetrievedChunk]
+
+
+class AssistantAnswerSource(BaseModel):
+    document_id: int
+    document_name: str
+    page_start: int | None
+    page_end: int | None
+    chunk_index: int
+    similarity: float
+
+
+class AssistantAnswerResponse(BaseModel):
+    answer: str
+    sources: list[AssistantAnswerSource]

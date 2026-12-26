@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str | None = None
     GEMINI_EMBEDDING_MODEL: str = "gemini-embedding-001"
     GEMINI_TOKENIZER_MODEL: str = "gemini-3.8-flash"
+    LLM_PROVIDER: str = "gemini"
+    LLM_MODEL: str = "gemini-3.8-flash"
     EMBEDDING_DIMENSION: int = 768
     CHUNK_SIZE_TOKENS: int = 400
     CHUNK_OVERLAP_TOKENS: int = 60

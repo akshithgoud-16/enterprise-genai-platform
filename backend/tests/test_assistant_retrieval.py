@@ -37,8 +37,11 @@ def sqlite_vector_search(monkeypatch):
             organization_id=organization_id,
             assistant_id=assistant_id,
             limit=limit,
-        ).with_only_columns(DocumentChunk).order_by(None)
-        return [(chunk, 0.0) for chunk in self.db.scalars(statement).all()]
+        ).with_only_columns(DocumentChunk, Document).order_by(None)
+        return [
+            (chunk, document, 0.0)
+            for chunk, document in self.db.execute(statement).all()
+        ]
 
     monkeypatch.setattr(DocumentChunkRepository, "search_similar", search)
 

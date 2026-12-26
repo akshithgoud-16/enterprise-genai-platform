@@ -32,6 +32,8 @@ MAX_UPLOAD_SIZE_BYTES=10485760
 GEMINI_API_KEY=
 GEMINI_EMBEDDING_MODEL=gemini-embedding-001
 GEMINI_TOKENIZER_MODEL=gemini-3.8-flash
+LLM_PROVIDER=gemini
+LLM_MODEL=gemini-3.8-flash
 EMBEDDING_DIMENSION=768
 CHUNK_SIZE_TOKENS=400
 CHUNK_OVERLAP_TOKENS=60
@@ -43,7 +45,7 @@ Generate a signing secret locally with:
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-`DATABASE_URL` and `JWT_SECRET_KEY` are required. The JWT secret must be at least 32 characters. Successful upload processing also requires `GEMINI_API_KEY` for both Gemini token counting and embedding generation. The chunker sends candidate chunk text to the Gemini `countTokens` endpoint using `GEMINI_TOKENIZER_MODEL` (default `gemini-3.8-flash`). Token counts therefore come from the tokenizer model and are an approximation for the embedding model. Token counting and embedding failures are surfaced as document processing failures.
+`DATABASE_URL` and `JWT_SECRET_KEY` are required. The JWT secret must be at least 32 characters. Successful upload processing and answer generation require `GEMINI_API_KEY`. The chunker sends candidate chunk text to the Gemini `countTokens` endpoint using `GEMINI_TOKENIZER_MODEL` (default `gemini-3.8-flash`). Token counts therefore come from the tokenizer model and are an approximation for the embedding model. Token counting and embedding failures are surfaced as document processing failures. `LLM_PROVIDER` and `LLM_MODEL` configure answer generation (defaults: `gemini` and `gemini-3.8-flash`).
 
 `CHUNK_SIZE_TOKENS` and `CHUNK_OVERLAP_TOKENS` default to 400 and 60, measured using `GEMINI_TOKENIZER_MODEL`. The overlap is selected from word-boundary-aligned suffixes and can be slightly below 60 tokens because the Gemini endpoint returns a count, not token boundaries. The chunker verifies each final chunk against the tokenizer model's count and never emits a chunk over the configured size.
 
@@ -75,6 +77,7 @@ Open `http://127.0.0.1:8000/docs` for Swagger UI.
 4. Call `POST /documents/upload` with one PDF, DOCX, or UTF-8 TXT file. The API selects the caller's assistant automatically; no user, organization, or assistant ID is accepted for routing. Extraction, chunking, Gemini embedding, and vector persistence run synchronously before the response is returned.
 5. Call `GET /documents` to list only that user's documents. Successful uploads return status `completed` after extraction, chunking, embedding generation, and vector persistence; any processing failure returns the stored document with status `failed` and an error message.
 6. Call `POST /assistants/{assistant_id}/query` with `{"question":"...","limit":5}` to retrieve the most similar chunks. The authenticated user's organization and assistant ownership are resolved on the backend; request-supplied tenant IDs are rejected. The PostgreSQL vector query constrains both the chunk and its document to that organization and assistant before ranking and limiting results.
+7. Call `POST /assistants/{assistant_id}/answer` with the same request body to generate an answer from only those retrieved chunks. The response includes source metadata (document name, page range when available, chunk index, and similarity). If retrieval returns no chunks, the API reports that the information is not available in uploaded documents without calling Gemini.
 
 Uploads are limited by `MAX_UPLOAD_SIZE_BYTES` (10 MiB by default). File extension and basic file structure are checked before storage. Processing is synchronous during upload and can increase response time. The extracted text, metadata, chunks, and embeddings are stored internally; they are not included in the document API response. Successfully persisted embeddings from a partially failed embedding run are retained and reused on a retry.
 

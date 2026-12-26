@@ -41,8 +41,11 @@ class AssistantRetrievalService:
             RetrievedChunk(
                 content=chunk.content,
                 document_id=chunk.document_id,
+                document_name=document.original_filename,
+                page_start=chunk.page_start,
+                page_end=chunk.page_end,
                 chunk_index=chunk.chunk_index,
                 similarity=1.0 - distance,
             )
-            for chunk, distance in matches
+            for chunk, document, distance in matches
         ]

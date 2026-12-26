@@ -64,7 +64,7 @@ class DocumentChunkRepository:
         organization_id: int,
         assistant_id: int,
         limit: int,
-    ) -> list[tuple[DocumentChunk, float]]:
+    ) -> list[tuple[DocumentChunk, Document, float]]:
         statement = self._similarity_statement(
             embedding=embedding,
             organization_id=organization_id,
@@ -72,8 +72,8 @@ class DocumentChunkRepository:
             limit=limit,
         )
         return [
-            (chunk, float(distance))
-            for chunk, distance in self.db.execute(statement).all()
+            (chunk, document, float(distance))
+            for chunk, document, distance in self.db.execute(statement).all()
         ]
 
     @staticmethod
@@ -83,7 +83,7 @@ class DocumentChunkRepository:
         organization_id: int,
         assistant_id: int,
         limit: int,
-    ) -> Select[tuple[DocumentChunk, float]]:
+    ) -> Select[tuple[DocumentChunk, Document, float]]:
         if (
             not isinstance(organization_id, int)
             or organization_id <= 0
@@ -96,7 +96,7 @@ class DocumentChunkRepository:
 
         distance = DocumentChunk.embedding.cosine_distance(embedding)
         return (
-            select(DocumentChunk, distance.label("distance"))
+            select(DocumentChunk, Document, distance.label("distance"))
             .join(Document, Document.id == DocumentChunk.document_id)
             .where(
                 DocumentChunk.organization_id == organization_id,
