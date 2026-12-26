@@ -49,21 +49,29 @@ class EmbeddingService:
         self.provider_identity = f"gemini:{self.model}"
 
     def embed_text(self, text: str) -> EmbeddingResult:
-        return self.embed_texts([text])[0]
+        return self._embed_with_gemini(text, task_type="RETRIEVAL_DOCUMENT")
+
+    def embed_query(self, text: str) -> EmbeddingResult:
+        return self._embed_with_gemini(text, task_type="RETRIEVAL_QUERY")
 
     def embed_texts(self, texts: list[str]) -> list[EmbeddingResult]:
         if not self.api_key:
             raise EmbeddingError("GEMINI_API_KEY is required for document embeddings")
-        return [self._embed_with_gemini(text) for text in texts]
+        return [
+            self._embed_with_gemini(text, task_type="RETRIEVAL_DOCUMENT")
+            for text in texts
+        ]
 
-    def _embed_with_gemini(self, text: str) -> EmbeddingResult:
+    def _embed_with_gemini(self, text: str, *, task_type: str) -> EmbeddingResult:
+        if not self.api_key:
+            raise EmbeddingError("GEMINI_API_KEY is required for document embeddings")
         model = urllib.parse.quote(self.model, safe="/")
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{model}:embedContent"
         )
         payload = json.dumps({
-            "taskType": "RETRIEVAL_DOCUMENT",
+            "taskType": task_type,
             "outputDimensionality": self.dimension,
             "content": {
                 "parts": [{"text": text}],

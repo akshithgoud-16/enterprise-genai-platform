@@ -1,6 +1,8 @@
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import Select
 
+from app.models.document import Document
 from app.models.document_chunk import DocumentChunk
 
 
@@ -53,4 +55,57 @@ class DocumentChunkRepository:
     def delete_for_document(self, document_id: int) -> None:
         self.db.execute(
             delete(DocumentChunk).where(DocumentChunk.document_id == document_id)
+        )
+
+    def search_similar(
+        self,
+        *,
+        embedding: list[float],
+        organization_id: int,
+        assistant_id: int,
+        limit: int,
+    ) -> list[tuple[DocumentChunk, float]]:
+        statement = self._similarity_statement(
+            embedding=embedding,
+            organization_id=organization_id,
+            assistant_id=assistant_id,
+            limit=limit,
+        )
+        return [
+            (chunk, float(distance))
+            for chunk, distance in self.db.execute(statement).all()
+        ]
+
+    @staticmethod
+    def _similarity_statement(
+        *,
+        embedding: list[float],
+        organization_id: int,
+        assistant_id: int,
+        limit: int,
+    ) -> Select[tuple[DocumentChunk, float]]:
+        if (
+            not isinstance(organization_id, int)
+            or organization_id <= 0
+            or not isinstance(assistant_id, int)
+            or assistant_id <= 0
+        ):
+            raise ValueError("A valid organization and assistant scope is required")
+        if limit <= 0:
+            raise ValueError("Search limit must be greater than zero")
+
+        distance = DocumentChunk.embedding.cosine_distance(embedding)
+        return (
+            select(DocumentChunk, distance.label("distance"))
+            .join(Document, Document.id == DocumentChunk.document_id)
+            .where(
+                DocumentChunk.organization_id == organization_id,
+                DocumentChunk.assistant_id == assistant_id,
+                Document.organization_id == organization_id,
+                Document.assistant_id == assistant_id,
+                Document.status == "completed",
+                DocumentChunk.embedding.is_not(None),
+            )
+            .order_by(distance)
+            .limit(limit)
         )

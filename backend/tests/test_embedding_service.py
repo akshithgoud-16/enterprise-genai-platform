@@ -47,6 +47,20 @@ def test_embedding_service_uses_gemini_and_returns_expected_dimension(monkeypatc
     assert len(result.vector) == 768
 
 
+def test_embedding_service_uses_retrieval_query_task_type(monkeypatch):
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append(request)
+        return FakeResponse({"embedding": {"values": [0.25] * 768}})
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    EmbeddingService(api_key="test-key").embed_query("question")
+
+    assert json.loads(requests[0].data)["taskType"] == "RETRIEVAL_QUERY"
+
+
 def test_embedding_service_retries_rate_limit_and_uses_retry_after(monkeypatch):
     calls = []
     delays = []

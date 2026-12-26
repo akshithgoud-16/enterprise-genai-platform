@@ -16,3 +16,21 @@ class AssistantRead(BaseModel):
     welcome_message: str
     system_prompt: str | None = None
     status: str
+
+
+class AssistantQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(..., min_length=1, max_length=4000)
+    limit: int = Field(default=5, ge=1, le=20)
+
+
+class RetrievedChunk(BaseModel):
+    content: str
+    document_id: int
+    chunk_index: int
+    similarity: float
+
+
+class AssistantQueryResponse(BaseModel):
+    chunks: list[RetrievedChunk]
